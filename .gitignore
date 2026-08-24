@@ -21,3 +21,7 @@ manifests/*-secret.yaml
 
 # Sorgente unica dei segreti (fuori da git)
 secrets/
+
+# Claude
+CLAUDE.md
+.claude/
