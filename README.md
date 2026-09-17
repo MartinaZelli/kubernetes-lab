@@ -41,7 +41,7 @@ kubernetes-lab/
 ├── scripts/      # prerequisiti dell'host + generazione dei Secret
 ├── cluster/
 │   ├── k3s/      # fase 1: installazione con k3s
-│   └── kubeadm/  # fase 2: installazione manuale (da fare)
+│   └── kubeadm/  # fase 2: installazione manuale
 ├── manifests/    # l'applicazione: identica su entrambi i cluster
 └── secrets/      # NON versionato: sorgente unica delle credenziali
 ```
