@@ -16,13 +16,23 @@ spec:
     spec:
       restartPolicy: OnFailure # restartPolicy: OnFailure è obbligatorio nei Job. Riavvia il container solo se esce con errore.
       containers:
-        - name: popola-db
-          image: ghcr.io/martinazelli/menu:v2
-          command: ["python3", "popola_db/popola_db.py"] # command sovrascrive il CMD del Dockerfile. È la stessa immagine dell'app, comando diverso — la traduzione esatta del tuo docker-compose.
+        - name: migrazioni
+          image: ghcr.io/martinazelli/menu:v1.3.0
+          # Migrazioni Alembic invece di popola_db.py. popola_db.py allinea il DB al
+          # dataset: CANCELLA i piatti aggiunti dall'interfaccia e svuota i menu
+          # salvati. Le migrazioni aggiungono solo cio' che manca e non cancellano
+          # nulla; rilanciate non fanno niente (la tabella alembic_version ricorda
+          # cosa e' gia' applicato). Su un DB creato da popola_db.py con :v2 lo
+          # "adottano": 0001 -> 0006 aggiunge solo colonne, tabelle e dati mancanti.
+          # Stessa immagine del backend, comando diverso.
+          command: ["python3", "-m", "src.migrazioni"]
           env:
-            - name: PYTHONPATH
-              value: /app
-              # PYTHONPATH: /app serve perché lo script gira da /app/popola_db/ ma importa from src.database import ..., e src sta in /app. Preso dal docker-compose: senza, l'import fallisce.
+            - name: DB_STRICT
+              value: "true"
+              # DB_STRICT: se manca una variabile DB_* il processo esce con errore
+              # invece di usare in silenzio un default sbagliato. E a differenza di
+              # popola_db.py, le migrazioni escono con codice 1 se falliscono:
+              # il Job risulta Failed, non Completed.
           envFrom:
             - secretRef:
                 name: db-connection #envFrom con db-connection funziona senza mappature perché il Secret ha già i nomi DB_* che lo script si aspetta.

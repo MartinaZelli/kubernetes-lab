@@ -1,0 +1,40 @@
+# Configurazione del proxy: divide le richieste per PERCORSO.
+# Le pagine chiamano le API con percorsi relativi (/menu/...), quindi pagine e
+# API devono stare dietro lo stesso indirizzo (nodo:30080). Il proxy manda
+# /menu, /docs e /openapi.json al backend, tutto il resto al frontend.
+# Sono le stesse regole di deploy/compose/proxy.conf in menu_v2.0 (e dell'Ingress
+# del chart Helm): un Ingress controller farebbe questo lavoro, qui lo vediamo a mano.
+#
+# Una modifica a questa ConfigMap NON arriva da sola ai pod: dopo l'apply serve
+#   kubectl rollout restart deployment/proxy -n web
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: proxy-config
+  namespace: web
+  labels:
+    progetto: menu
+data:
+  default.conf: |
+    server {
+        listen 8080;
+        server_tokens off;
+
+        # $http_host e non $host: $host perde la porta (30080) e i redirect
+        # del backend (es. /docs/ -> /docs) manderebbero il browser sulla 80.
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # "= /menu" e' il percorso esatto, "/menu/" tutto cio' che sta sotto:
+        # cosi' un ipotetico /menuX non finisce al backend.
+        location = /menu         { proxy_pass http://api:8000; }
+        location /menu/          { proxy_pass http://api:8000; }
+        location = /docs         { proxy_pass http://api:8000; }
+        location /docs/          { proxy_pass http://api:8000; }
+        location = /openapi.json { proxy_pass http://api:8000; }
+        # Tutto il resto (pagine, CSS, JS). /health/* finisce qui e risponde
+        # 404: le sonde servono al kubelet, non a chi sta fuori dal cluster.
+        location /               { proxy_pass http://frontend:8080; }
+    }
