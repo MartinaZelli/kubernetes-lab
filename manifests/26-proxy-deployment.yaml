@@ -1,0 +1,71 @@
+# Il punto d'ingresso: il NodePort 30080 (21-web-service.yaml) porta qui.
+# nginx risolve i nomi "api" e "frontend" all'avvio: se i loro Service non
+# esistono ancora, il container esce e riparte finche' non li trova. Per questo
+# il file ha un numero piu' alto di 22 e 24.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proxy
+  namespace: web
+  labels:
+    progetto: menu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: proxy
+  template:
+    metadata:
+      labels:
+        app: proxy
+        progetto: menu
+    spec:
+      securityContext:
+        runAsUser: 101
+        runAsGroup: 101
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: proxy
+          # nginx-unprivileged (stessa base dell'immagine del frontend) invece di
+          # nginx: gira come utente 101 sulla 8080, senza root e senza capability.
+          image: nginxinc/nginx-unprivileged:1.30.6-alpine3.24-slim
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            # subPath monta UN file della ConfigMap al posto del default.conf
+            # dell'immagine, lasciando intatto il resto di /etc/nginx/conf.d.
+            - name: config
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          # Sonda TCP: controlla solo che nginx ascolti. Una sonda HTTP su / passerebbe
+          # dal frontend, e un frontend giu' farebbe riavviare anche il proxy.
+          readinessProbe:
+            tcpSocket:
+              port: http
+          livenessProbe:
+            tcpSocket:
+              port: http
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+            limits:
+              memory: "64Mi"
+      volumes:
+        - name: config
+          configMap:
+            name: proxy-config
+        - name: tmp
+          emptyDir: {}

@@ -1,0 +1,16 @@
+# Nome stabile "frontend:8080", solo interno: anche qui si arriva dal proxy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: web
+  labels:
+    progetto: menu
+spec:
+  type: ClusterIP
+  selector:
+    app: frontend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

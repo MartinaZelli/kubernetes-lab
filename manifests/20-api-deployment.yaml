@@ -1,7 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: web
+  name: api
   namespace: web
   labels:
     progetto: menu
@@ -9,21 +9,21 @@ spec:
   replicas: 2
   selector:
     matchLabels:
-      app: web
+      app: api
   template:
     metadata:
       labels:
-        app: web
+        app: api
         progetto: menu
     spec:
       affinity:
         podAntiAffinity:
           # ── ATTIVA ── vincolo DURO: se non è soddisfabile il pod resta Pending.
-          # Il labelSelector dell'anti-affinity punta ai pod stessi. Leggilo così: "non schedulare questo pod su un nodo che ospita già un pod con app: web". Siccome i pod di questo Deployment hanno proprio quell'etichetta, la regola li respinge a vicenda
+          # Il labelSelector dell'anti-affinity punta ai pod stessi. Leggilo così: "non schedulare questo pod su un nodo che ospita già un pod con app: api". Siccome i pod di questo Deployment hanno proprio quell'etichetta, la regola li respinge a vicenda
           requiredDuringSchedulingIgnoredDuringExecution:
             - labelSelector:
                 matchLabels:
-                  app: web
+                  app: api
               topologyKey: kubernetes.io/hostname
 
           # ── ALTERNATIVA 1 ── preferenza: ci prova, ma se non riesce schedula comunque.
@@ -33,7 +33,7 @@ spec:
           #     podAffinityTerm:
           #       labelSelector:
           #         matchLabels:
-          #           app: web
+          #           app: api
           #       topologyKey: kubernetes.io/hostname
 
       # ── ALTERNATIVA 2 ── topologySpreadConstraints: distribuzione uniforme.
@@ -47,17 +47,33 @@ spec:
       #     whenUnsatisfiable: DoNotSchedule
       #     labelSelector:
       #       matchLabels:
-      #         app: web
+      #         app: api
 
       containers:
         - name: menu
-          image: ghcr.io/martinazelli/menu:v2
+          # Solo le API: dalla v1.3.0 le pagine sono nell'immagine menu-frontend
+          # (22-frontend-deployment.yaml). Tag di versione e non :v2 fisso: a ogni
+          # release cambia il manifest, quindi il rollout parte e IfNotPresent basta.
+          image: ghcr.io/martinazelli/menu:v1.3.0
+          imagePullPolicy: IfNotPresent
           ports:
             - name: http
               containerPort: 8000
           envFrom:
             - secretRef:
                 name: db-connection
+          # readiness TOCCA il database (SELECT 1): se MySQL cade, i pod escono
+          # dal Service (niente traffico) ma restano vivi.
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+          # liveness NON tocca il database: se dipendesse da MySQL, un suo
+          # singhiozzo farebbe riavviare in ciclo tutte le repliche.
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
           resources:
             requests:
               memory: "128Mi"

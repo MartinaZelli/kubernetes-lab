@@ -91,8 +91,9 @@ collide sia con la LAN di casa sia con la rete delle VM.
 
 Applicazione distribuita su due namespace:
 
-- **`web`** — `Deployment` a 2 repliche con anti-affinity, `Service` NodePort
-  sulla 30080, `Job` di inizializzazione del database
+- **`web`** — backend `api` (2 repliche con anti-affinity), `frontend` con le
+  pagine, `proxy` nginx che divide i percorsi, `Service` NodePort sulla 30080
+  verso il proxy, `Job` delle migrazioni del database
 - **`db`** — `StatefulSet` MySQL con volume `local-path`, `Service` ClusterIP
 
 ## Ricostruire tutto da zero
@@ -116,15 +117,20 @@ Verifica finale:
 
 ```bash
 kubectl get pods -A -o wide
-curl -s http://192.168.150.11:30080/menu/elenco-piatti | head -c 200
+curl -s http://192.168.150.11:30080/menu/elenco-piatti | head -c 200   # API
+curl -sI http://192.168.150.11:30080/piatti.html | head -1             # pagine
 ```
+
+Chi arriva da `:v2` (immagine unica) segue i passi di
+[manifests/manifests_readme.md](manifests/manifests_readme.md), sezione
+"Aggiornare da `:v2` alle due immagini": non basta un `apply`.
 
 ## Componenti esterni
 
 | Cosa | Dove |
 |---|---|
 | Codice dell'applicazione | [menu_v2.0](https://github.com/MartinaZelli/menu_v2.0) |
-| Immagine container | `ghcr.io/martinazelli/menu:v2` (GHCR, pubblica) |
+| Immagini container | `ghcr.io/martinazelli/menu:v1.3.0` (backend) e `ghcr.io/martinazelli/menu-frontend:v1.3.0` (pagine), GHCR, pubbliche |
 | Progetto da cui deriva `infra/` | [terraform_exercise](https://github.com/MartinaZelli/terraform_exercise) |
 
 ## Cosa NON è versionato

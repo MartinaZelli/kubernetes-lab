@@ -801,14 +801,14 @@ servizio di destinazione. È lo stesso errore che dava `apt` sulle VM.
 ### La diagnosi, per esclusione
 
 ```bash
-kubectl exec -n web deploy/web -- cat /etc/resolv.conf
+kubectl exec -n web deploy/api -- cat /etc/resolv.conf
 ```
 
 Corretto: `nameserver 10.96.0.10`, il Service di CoreDNS. Quindi la
 configurazione è giusta ma il pod non riesce a **parlare** con CoreDNS.
 
 ```bash
-kubectl exec -n web deploy/web -- python3 -c "import socket; print(socket.gethostbyname('kubernetes.default.svc.cluster.local'))"
+kubectl exec -n web deploy/api -- python3 -c "import socket; print(socket.gethostbyname('kubernetes.default.svc.cluster.local'))"
 ```
 
 Fallisce anche su un nome che esiste sempre → non è il singolo Service, è il DNS
@@ -829,7 +829,7 @@ kubectl exec -n web POD -- python3 -c "import socket; s=socket.socket(); s.setti
 | pod → pod **su nodo diverso** | `11` (timeout) ❌ |
 | pod → IP del Service CoreDNS | `11` ❌ |
 
-⚠️ Attenzione a `deploy/web`: sceglie **un pod a caso** tra le repliche. Con pod
+⚠️ Attenzione a `deploy/api` (fino a `:v2` si chiamava `deploy/web`): sceglie **un pod a caso** tra le repliche. Con pod
 su nodi diversi il risultato cambia da un'esecuzione all'altra. Per un test
 deterministico va nominato il pod preciso.
 

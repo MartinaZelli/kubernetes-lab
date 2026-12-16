@@ -31,8 +31,8 @@ Gli oggetti Kubernetes **non si riferiscono l'uno all'altro per nome**. Si
 riferiscono per **etichetta**.
 
 Un `Service` non dice "manda il traffico al pod `web-69cdf59c65-fvqsg`" — dice
-"manda il traffico a qualunque pod abbia l'etichetta `app: web`". Un `Deployment`
-non elenca i suoi pod: dice "voglio due pod con l'etichetta `app: web`".
+"manda il traffico a qualunque pod abbia l'etichetta `app: api`". Un `Deployment`
+non elenca i suoi pod: dice "voglio due pod con l'etichetta `app: api`".
 
 È un accoppiamento indiretto, e ha una conseguenza importante:
 
@@ -76,9 +76,14 @@ l'oggetto (qui lo verifica, per fortuna).
 | `11-db-pvc.yaml` | `PersistentVolumeClaim` | `db` | Richiesta di 5Gi su StorageClass `local-path` |
 | `12-db-statefulset.yaml` | `StatefulSet` | `db` | MySQL 8.0, 1 replica, volume montato su `/var/lib/mysql` |
 | `13-db-service.yaml` | `Service` (ClusterIP) | `db` | Nome stabile `mysql:3306`, solo interno |
-| `20-web-deployment.yaml` | `Deployment` | `web` | 2 repliche + `podAntiAffinity` dura |
-| `21-web-service.yaml` | `Service` (NodePort) | `web` | Espone la 80 sulla porta 30080 di **ogni** nodo |
-| `22-web-secret.example.yaml` | `Secret` (template) | `web` | Segnaposto per la connessione al DB |
+| `15-app-db-init-job.yaml` | `Job` | `web` | Migrazioni Alembic del database (`python3 -m src.migrazioni`) |
+| `20-api-deployment.yaml` | `Deployment` | `web` | Backend (solo API): 2 repliche + `podAntiAffinity` dura + sonde |
+| `21-web-service.yaml` | `Service` (NodePort) | `web` | Espone il **proxy** sulla porta 30080 di **ogni** nodo |
+| `22-api-service.yaml` | `Service` (ClusterIP) | `web` | Nome stabile `api:8000`, solo interno |
+| `23-frontend-deployment.yaml` | `Deployment` | `web` | Le pagine (nginx non privilegiato), 1 replica |
+| `24-frontend-service.yaml` | `Service` (ClusterIP) | `web` | Nome stabile `frontend:8080`, solo interno |
+| `25-proxy-configmap.yaml` | `ConfigMap` | `web` | Configurazione di nginx: chi riceve quale percorso |
+| `26-proxy-deployment.yaml` | `Deployment` | `web` | Il proxy nginx che divide pagine e API |
 
 ## Ordine di applicazione
 
@@ -90,8 +95,14 @@ kubectl apply -f manifests/00-namespaces.yaml   # i namespace devono esistere pr
 kubectl apply -f manifests/11-db-pvc.yaml
 kubectl apply -f manifests/12-db-statefulset.yaml
 kubectl apply -f manifests/13-db-service.yaml
-kubectl apply -f manifests/20-web-deployment.yaml
+kubectl apply -f manifests/15-app-db-init-job.yaml   # lo schema del DB prima del backend che lo legge
+kubectl apply -f manifests/20-api-deployment.yaml
 kubectl apply -f manifests/21-web-service.yaml
+kubectl apply -f manifests/22-api-service.yaml
+kubectl apply -f manifests/23-frontend-deployment.yaml
+kubectl apply -f manifests/24-frontend-service.yaml
+kubectl apply -f manifests/25-proxy-configmap.yaml
+kubectl apply -f manifests/26-proxy-deployment.yaml   # per ultimo: nginx cerca "api" e "frontend" all'avvio
 ```
 
 Oppure tutto in un colpo (`kubectl` ordina internamente i tipi di risorsa, ma il
@@ -150,7 +161,7 @@ non sposta i pod già in esecuzione: non fa quasi mai migrazioni spontanee.
 
 **Il `labelSelector` è auto-referenziale**: punta ai pod che hanno la stessa
 etichetta di quelli che sta creando. Leggilo come "non schedulare questo pod dove
-c'è già un pod `app: web`". La prima volta sembra strano.
+c'è già un pod `app: api`". La prima volta sembra strano.
 
 ## Le tre porte di un Service
 
@@ -416,10 +427,10 @@ aprire il browser, e riflette la versione **del tuo** cluster.
 | `k apply -f manifests/` | applica un'intera cartella | |
 | `k diff -f <file>` | mostra cosa cambierebbe **senza applicare** | l'equivalente di `tofu plan` |
 | `k delete -f <file>` | rimuove gli oggetti descritti nel file | |
-| `k rollout restart deploy/web -n web` | ricrea i pod senza cambiare il manifest | serve per rileggere un Secret cambiato |
-| `k rollout status deploy/web -n web` | attende il completamento di un rollout | |
-| `k rollout undo deploy/web -n web` | torna alla versione precedente | |
-| `k scale deploy/web -n web --replicas=4` | cambia le repliche | **imperativo**: divergenza dal repo |
+| `k rollout restart deploy/api -n web` | ricrea i pod senza cambiare il manifest | serve per rileggere un Secret o una ConfigMap cambiati |
+| `k rollout status deploy/api -n web` | attende il completamento di un rollout | |
+| `k rollout undo deploy/api -n web` | torna alla versione precedente | |
+| `k scale deploy/api -n web --replicas=4` | cambia le repliche | **imperativo**: divergenza dal repo |
 
 ⚠️ **`scale` e simili creano divergenza.** Dopo uno `scale` il cluster e il file
 non concordano più: è il modo classico in cui l'infrastruttura come codice
@@ -455,11 +466,11 @@ IP (`10.42.0.x` vs `10.42.2.x`) indicano nodi diversi.
 Esperimento: chiedere più repliche che nodi.
 
 ```bash
-k scale deploy/web -n web --replicas=4
+k scale deploy/api -n web --replicas=4
 k get pods -n web -o wide       # 3 Running su 3 nodi + 1 Pending
 k get events -n web --field-selector reason=FailedScheduling
 # "0/3 nodes are available: 3 node(s) didn't match pod anti-affinity rules"
-k apply -f manifests/20-web-deployment.yaml   # riallinea a 2
+k apply -f manifests/20-api-deployment.yaml   # riallinea a 2
 ```
 
 Nel messaggio compare anche `preemption: No preemption victims found`. La
@@ -568,11 +579,11 @@ k api-resources | grep -i statefulset    # colonna APIVERSION
 
 ---
 
-## Il `Job` di inizializzazione
+## Il `Job` di inizializzazione: le migrazioni
 
-`main.py` **non chiama mai** `init_db()`: le tabelle le crea `popola_db.py`, che
-nel `docker-compose` originale era un secondo servizio. Senza, l'app parte e
-fallisce alla prima query.
+`main.py` **non crea le tabelle**: senza un passo che le prepari, l'app parte e
+fallisce alla prima query. Nel `docker-compose` originale lo faceva un secondo
+servizio, `popola-db`.
 
 In Kubernetes questo è un **`Job`**: un pod che gira una volta, fa il suo lavoro
 e termina. È l'oggetto pensato per migrazioni di database e task di
@@ -584,12 +595,29 @@ inizializzazione.
 | `restartPolicy: OnFailure` | obbligatorio: `Always` non è ammesso nei Job, sarebbe una contraddizione |
 | `backoffLimit: 3` | dopo tre fallimenti smette; senza, riproverebbe all'infinito |
 | `ttlSecondsAfterFinished: 3600` | Job e pod si autocancellano dopo un'ora; senza, restano a sporcare `get pods` |
-| `command: ["python3","popola_db/popola_db.py"]` | sovrascrive il `CMD` del Dockerfile: **stessa immagine, comando diverso** |
-| `PYTHONPATH: /app` | lo script gira da `/app/popola_db/` ma importa `from src.database import …` |
+| `command: ["python3","-m","src.migrazioni"]` | sovrascrive il `CMD` del Dockerfile: **stessa immagine del backend, comando diverso** |
+| `DB_STRICT: "true"` | se manca una variabile `DB_*` il processo esce con errore invece di usare un default sbagliato |
 
 Un'immagine è un **ambiente di esecuzione**, non un programma: contiene tutto il
-necessario e il comando si sceglie all'avvio. Per questo app e Job condividono la
-stessa immagine.
+necessario e il comando si sceglie all'avvio. Per questo backend e Job
+condividono la stessa immagine.
+
+### Perché le migrazioni e non più `popola_db.py`
+
+Fino a `:v2` il Job lanciava `popola_db/popola_db.py`. Dalla v1.3.0 lancia le
+migrazioni **Alembic**. Il motivo è cosa succede rilanciandolo:
+
+| | `popola_db.py` (prima) | migrazioni Alembic (ora) |
+|---|---|---|
+| Piatti aggiunti dall'interfaccia | **cancellati** (allinea il DB al dataset) | intatti |
+| Menù salvati (`pasti_salvati`) | **svuotati** | intatti |
+| Colonne nuove su un DB esistente | non le aggiunge (il backend nuovo fallisce con `Unknown column`) | le aggiunge |
+| Rilanciato due volte | rifà tutto | non fa niente: `alembic_version` ricorda cosa è applicato |
+| Se fallisce | cattura le eccezioni ed esce `0`: Job `Completed` anche se è andato male | esce `1`: Job `Failed` |
+
+Le migrazioni **adottano** il database creato da `popola_db.py`: la `0001` crea
+solo le tabelle mancanti, `0003`–`0005` aggiungono colonne e tabelle solo se
+mancano, `0002` e `0006` inseriscono solo i dati mancanti.
 
 **Un Job è in gran parte immutabile.** `kubectl apply` su uno esistente con
 modifiche fallisce. Per rieseguirlo:
@@ -600,11 +628,15 @@ kubectl apply -f manifests/15-app-db-init-job.yaml
 kubectl logs -n web job/db-init --follow
 ```
 
-⚠️ `popola_db.py` cattura le eccezioni e **non esce con codice non-zero**: un
-Job può risultare `Completed` anche se il popolamento è fallito. Leggere sempre
-i log e cercare `Sincronizzazione database completata.`
+Nei log, la prima volta, una riga per migrazione e la revisione finale:
 
-⚠️ Rieseguirlo **svuota `pasti_salvati`**: cancella lo storico dei menù.
+```text
+[migrazioni] Running upgrade 0005 -> 0006, Ricette dei piatti del dataset, ...
+[migrazioni] Database alla revisione 0006.
+```
+
+Rilanciato su un DB già aggiornato: nessuna riga `Running upgrade`, solo la
+revisione. È la prova dell'idempotenza.
 
 ## L'immagine dell'applicazione
 
@@ -613,14 +645,28 @@ container su un nodo, ma l'immagine deve già esistere ed essere scaricabile. No
 c'è nessun passo di build — differenza sostanziale rispetto ad Ansible con
 `community.docker`, che poteva costruire sul posto.
 
-L'immagine sta su GHCR ed è **pubblica**, quindi i nodi la scaricano senza
-credenziali. Se fosse privata servirebbe un Secret di tipo `docker-registry`
+Dalla v1.3.0 le immagini sono **due**, pubblicate insieme con lo stesso tag a ogni
+release di menu_v2.0:
+
+| Immagine | Contenuto | Porta |
+|---|---|---|
+| `ghcr.io/martinazelli/menu:v1.3.0` | backend FastAPI: API `/menu/*`, `/docs`, `/openapi.json`, sonde `/health/*`, migrazioni | 8000 |
+| `ghcr.io/martinazelli/menu-frontend:v1.3.0` | le pagine statiche, servite da nginx non privilegiato (uid 101) | 8080 |
+
+Il backend **non serve più le pagine**: `/` e `/piatti.html` sulla 8000
+rispondono 404. Per questo serve il proxy (vedi sotto).
+
+Le immagini stanno su GHCR e sono **pubbliche**, quindi i nodi le scaricano senza
+credenziali. ⚠️ GHCR crea i pacchetti nuovi come privati: `menu-frontend` va
+reso pubblico dopo la prima release, altrimenti il pod resta in
+`ImagePullBackOff`. Se fosse privata servirebbe un Secret di tipo `docker-registry`
 referenziato con `imagePullSecrets`.
 
 Isolare un problema di registry da un problema di manifest:
 
 ```bash
-ssh k8s-w1 'sudo k3s crictl pull ghcr.io/martinazelli/menu:v2 && echo SCARICATA'
+ssh k8s-w1 'sudo k3s crictl pull ghcr.io/martinazelli/menu:v1.3.0 && echo SCARICATA'
+ssh k8s-w1 'sudo k3s crictl pull ghcr.io/martinazelli/menu-frontend:v1.3.0 && echo SCARICATA'
 ```
 
 `crictl` è il client del runtime dei container, l'equivalente di `docker` per
@@ -634,15 +680,23 @@ parte da sé.
 ## Aggiornare la versione: il rolling update
 
 ```bash
-sed -i 's|menu:v1|menu:v2|' manifests/20-web-deployment.yaml
-kubectl apply -f manifests/20-web-deployment.yaml
-kubectl rollout status deployment/web -n web
+# stesso tag in tre file: backend, Job delle migrazioni, frontend
+sed -i 's|:v1.3.0|:v1.4.0|' manifests/15-app-db-init-job.yaml \
+  manifests/20-api-deployment.yaml manifests/23-frontend-deployment.yaml
+kubectl delete job db-init -n web --ignore-not-found
+kubectl apply -f manifests/15-app-db-init-job.yaml       # PRIMA lo schema nuovo
+kubectl -n web wait --for=condition=complete job/db-init --timeout=300s
+kubectl apply -f manifests/20-api-deployment.yaml -f manifests/23-frontend-deployment.yaml
+kubectl rollout status deployment/api -n web
 ```
 
 Cambiando l'immagine, il Deployment crea un **nuovo ReplicaSet** e riduce
 gradualmente il vecchio, mantenendo il servizio disponibile. Con l'anti-affinity
 dura procede un pod alla volta: il pod nuovo deve trovare un nodo libero da altri
-pod `app: web`.
+pod `app: api`.
+
+L'ordine conta: il backend nuovo legge colonne che il database vecchio non ha.
+Se partisse prima delle migrazioni andrebbe in errore a ogni query.
 
 `kubectl rollout status` resta agganciato fino al completamento — meglio di un
 `get pods` ripetuto a mano.
@@ -650,8 +704,8 @@ pod `app: web`.
 I vecchi ReplicaSet restano per permettere il rollback:
 
 ```bash
-kubectl rollout history deployment/web -n web
-kubectl rollout undo deployment/web -n web
+kubectl rollout history deployment/api -n web
+kubectl rollout undo deployment/api -n web
 ```
 
 Sapere quale commit gira davvero:
@@ -659,34 +713,125 @@ Sapere quale commit gira davvero:
 ```bash
 kubectl get pods -n web -o custom-columns=\
 NOME:.metadata.name,NODO:.spec.nodeName,IMMAGINE:.spec.containers[0].image
-docker inspect ghcr.io/martinazelli/menu:v2 \
+docker inspect ghcr.io/martinazelli/menu:v1.3.0 \
   --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
 ```
 
 Un Job già completato **non** viene aggiornato dal rollout: è un fatto storico.
 Il tag nel suo manifest va allineato a mano per le esecuzioni future.
 
-## Porte: `port` e `targetPort` ora differiscono
+## Porte: `port` e `targetPort` differiscono
 
-Con app menu erano entrambe `80`. Con uvicorn il container ascolta sulla **8000**,
-mentre il Service resta sulla `80`:
+Il Service NodePort resta sulla `80` dentro il cluster, ma il container dietro
+ascolta su un'altra porta. Prima era uvicorn sulla **8000**; dalla v1.3.0 è il
+proxy nginx sulla **8080**:
 
 ```yaml
-port: 80          # il Service dentro il cluster
-targetPort: 8000  # la porta del container (uvicorn)
-nodePort: 30080   # la porta aperta su OGNI nodo
+port: 80           # il Service dentro il cluster
+targetPort: http   # la porta chiamata "http" nel container del proxy (8080)
+nodePort: 30080    # la porta aperta su OGNI nodo
 ```
 
-È il caso che rende evidente perché i tre campi sono distinti.
+`targetPort` per **nome** invece che per numero: se il container cambia porta si
+modifica solo il Deployment, il Service la segue.
+
+## Il proxy: un solo indirizzo, due applicazioni
+
+Le pagine chiamano le API con percorsi **relativi** (`fetch("/menu/elenco-piatti")`):
+il browser li manda allo stesso indirizzo da cui ha caricato la pagina. Quindi
+pagine e API devono stare dietro lo **stesso** `nodo:30080`, e qualcuno deve
+smistare per percorso:
+
+```text
+browser ──► nodo:30080 ──► Service web ──► proxy (nginx)
+                                             ├─ /menu, /docs, /openapi.json ──► Service api:8000 ──► backend ×2
+                                             └─ tutto il resto ───────────────► Service frontend:8080 ──► pagine
+```
+
+`/health/*` cade sul frontend e risponde 404: le sonde servono al kubelet, che
+parla direttamente con i pod, non a chi sta fuori dal cluster.
+
+| Scelta | Perché | Scartato |
+|---|---|---|
+| Proxy nginx in un Deployment | il lab non ha un Ingress controller di proposito (k3s con `--disable=traefik`): il proxy rende visibile il lavoro che un Ingress nasconde | riattivare Traefik e scrivere un `Ingress` come fa il chart Helm di menu_v2.0: meno file, ma nasconde proprio il livello che qui si studia |
+| Configurazione in una `ConfigMap` montata con `subPath` | la configurazione sta nel repo, l'immagine resta quella ufficiale | un'immagine nginx costruita apposta: un'altra cosa da pubblicare e versionare |
+| `nginx-unprivileged` sulla 8080 | gira come utente 101, root filesystem in sola lettura, nessuna capability: le stesse regole del frontend | `nginx` ufficiale sulla 80: richiede root per aprire una porta < 1024 e per scrivere in `/var/cache/nginx` |
+| `Host $http_host` | conserva la porta `:30080`: i redirect del backend (es. `/docs/` → `/docs`) restano sul NodePort | `Host $host`: perde la porta, il redirect manda il browser sulla 80 dove non risponde nessuno |
+| Sonde TCP sul proxy | controllano solo che nginx ascolti | una sonda HTTP su `/` passerebbe dal frontend: un frontend giù farebbe riavviare anche il proxy |
+
+Due trappole:
+
+- **nginx risolve i nomi all'avvio.** Se i Service `api` e `frontend` non
+  esistono ancora, nginx esce con `host not found in upstream` e il pod riparte
+  finché non li trova. Per questo i file dei Service hanno numeri più bassi del
+  proxy.
+- **Una ConfigMap modificata non arriva da sola ai pod.** Dopo l'`apply` serve
+  `kubectl rollout restart deployment/proxy -n web`.
+
+## Le sonde del backend
+
+Il backend v1.3.0 ha due endpoint di salute, con ruoli diversi:
+
+| Sonda | Endpoint | Tocca il DB | Se fallisce |
+|---|---|---|---|
+| `readinessProbe` | `/health/ready` | sì (`SELECT 1`, 503 se MySQL non risponde) | il pod esce dal Service: niente traffico, ma resta vivo |
+| `livenessProbe` | `/health/live` | no | il kubelet riavvia il container |
+
+Se anche la liveness dipendesse da MySQL, un suo singhiozzo farebbe riavviare in
+ciclo tutte le repliche, che invece stanno benissimo.
+
+## Aggiornare da `:v2` alle due immagini (una volta sola)
+
+`:v2` era un'immagine unica (API + pagine) costruita a mano; non riceve più
+aggiornamenti. Il passaggio a v1.3.0 cambia nomi e struttura, quindi non basta un
+`apply`:
+
+```bash
+kubectl config current-context                     # k3s o kubeadm?
+# 1. il Job vecchio (popola_db.py) va cancellato: il suo template è immutabile
+kubectl delete job db-init -n web --ignore-not-found
+# 2. le migrazioni adottano il DB creato da popola_db.py, PRIMA del backend nuovo
+kubectl apply -f manifests/15-app-db-init-job.yaml
+kubectl -n web wait --for=condition=complete job/db-init --timeout=300s
+kubectl logs -n web job/db-init | grep -E 'Running upgrade|revisione'
+# 3. backend, frontend, proxy; il NodePort passa dal vecchio "web" al proxy
+kubectl apply -f manifests/20-api-deployment.yaml -f manifests/21-web-service.yaml \
+  -f manifests/22-api-service.yaml -f manifests/23-frontend-deployment.yaml \
+  -f manifests/24-frontend-service.yaml -f manifests/25-proxy-configmap.yaml \
+  -f manifests/26-proxy-deployment.yaml
+# 4. il vecchio Deployment "web" non è più in nessun file: apply non lo tocca
+kubectl delete deployment web -n web
+kubectl -n web rollout status deployment/api
+```
+
+Il passo 4 è la trappola: `kubectl apply` gestisce solo gli oggetti descritti
+nei file. Il Deployment `web` (ora `api`) è stato rinominato, quindi per
+Kubernetes il vecchio è un oggetto diverso che nessuno ha chiesto di togliere:
+resterebbe lì a consumare RAM, senza più ricevere traffico.
+
+Verifica:
+
+```bash
+kubectl get pods -n web -o wide                                       # api 2/2 su nodi diversi, frontend, proxy
+curl -s  http://192.168.150.11:30080/menu/elenco-piatti | head -c 200 # API
+curl -sI http://192.168.150.11:30080/piatti.html | grep -i cache      # pagine: Cache-Control: no-cache
+curl -sI http://192.168.150.11:30080/docs/scalar | head -1            # documentazione: 200
+curl -sI http://192.168.150.11:30080/health/ready | head -1           # 404: sonde non esposte
+```
+
+Provato in un cluster kind usa e getta (1 control plane + 2 worker) con le
+immagini costruite dal branch della separazione: DB creato da `:v2` con
+`popola_db.py`, un piatto aggiunto e un menù salvato dall'interfaccia, poi i
+passi sopra. Migrazioni 0001 → 0006, piatto e 14 pasti salvati ancora presenti,
+tutte le pagine e le API 200 dal NodePort, `/health/*` 404, rilancio del Job
+senza `Running upgrade`.
 
 ---
 
 # Da fare
 
-- [ ] **Sonde di salute.** L'app non ha un endpoint `/health` (il suo README lo
-  segnala come "da implementare"): usare `/menu/elenco-piatti` o la radice
-  statica. Senza `readinessProbe`, durante un rollout il Service manda traffico
-  a un pod che non ha ancora finito di avviarsi
+- [x] **Sonde di salute.** Dalla v1.3.0: `/health/ready` e `/health/live` sul
+  backend, `/index.html` sul frontend, TCP sul proxy (vedi "Le sonde del backend")
 - [ ] Valutare un `initContainer` che attende MySQL, invece di lasciare l'app in
   crash loop al primo avvio
 - [ ] Rimuovere `10-db-secret.yaml` / `.example.yaml`, ora che `gen-secrets.sh`
